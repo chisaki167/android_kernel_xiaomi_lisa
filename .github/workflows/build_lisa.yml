@@ -1,0 +1,90 @@
+name: Build Kernel lisa (SukiSU-Nova + SUSFS)
+
+on:
+  workflow_dispatch: # Cho phép bấm chạy thủ công bất cứ lúc nào
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: 1. Giải phóng dung lượng ổ đĩa GitHub Runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get clean
+
+      - name: 2. Cài đặt công cụ biên dịch cần thiết
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache curl flex g++-multilib gcc-multilib git gnupg gperf liblz4-tool libncurses5-dev libssl-dev libxml2-utils lzop rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3
+
+      - name: 3. Tải mã nguồn Kernel của bạn
+        uses: actions/checkout@v4
+        with:
+          path: kernel
+          fetch-depth: 1
+
+      - name: 4. Tải trình biên dịch Neutron Clang & AnyKernel3
+        run: |
+          mkdir -p clang && cd clang
+          bash <(curl -s "https://githubusercontent.com") -S
+          cd ..
+          git clone --depth=1 https://github.com AnyKernel3
+
+      - name: 5. Tích hợp SukiSU-Nova & Cấu hình SUSFS/KPM
+        working-directory: kernel
+        run: |
+          # Tích hợp SukiSU-Nova nhánh main
+          curl -LSs "https://githubusercontent.com" | bash -s main
+
+          # Tự động tìm file defconfig của lisa
+          DEFCONFIG=$(find arch/arm64/configs -name "*lisa*defconfig" | head -n 1 | sed 's|arch/arm64/configs/||')
+          echo "Using defconfig: $DEFCONFIG"
+
+          # Bật các cờ KSU, KPM và SUSFS
+          cat << 'EOC' >> arch/arm64/configs/$DEFCONFIG
+          CONFIG_KSU=y
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y
+          CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_TRY_UMOUNT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KPM=y
+          CONFIG_KALLSYMS=y
+          CONFIG_KALLSYMS_ALL=y
+          EOC
+
+      - name: 6. Biên dịch Kernel (Make)
+        working-directory: kernel
+        run: |
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          DEFCONFIG=$(find arch/arm64/configs -name "*lisa*defconfig" | head -n 1 | sed 's|arch/arm64/configs/||')
+          
+          make -j$(nproc) O=out ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- $DEFCONFIG
+          make -j$(nproc) O=out ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+
+      - name: 7. Vá KPM (nếu hỗ trợ) & Đóng gói AnyKernel3.zip
+        run: |
+          IMAGE_PATH=$(find kernel/out/arch/arm64/boot -name "Image*" | head -n 1)
+          DTBO_PATH=$(find kernel/out/arch/arm64/boot -name "dtbo.img" | head -n 1)
+          
+          cp "$IMAGE_PATH" AnyKernel3/
+          [ -n "$DTBO_PATH" ] && cp "$DTBO_PATH" AnyKernel3/
+          
+          # Sửa tên thiết bị trong anykernel.sh sang lisa
+          sed -i 's/device.name1=.*/device.name1=lisa/g' AnyKernel3/anykernel.sh
+          sed -i 's/device.name2=.*/device.name2=renoir/g' AnyKernel3/anykernel.sh
+          
+          cd AnyKernel3
+          zip -r9 ../SukiSU-Nova-SUSFS-lisa.zip * -x .git README.md *placeholder
+
+      - name: 8. Tải file ZIP thành phẩm lên GitHub Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SukiSU-Nova-SUSFS-lisa
+          path: SukiSU-Nova-SUSFS-lisa.zip
