@@ -1,0 +1,464 @@
+
+name: Build Kernel lisa - SukiSU Nova
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-kernel-lisa
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Xiaomi 11 Lite 5G NE
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+
+    steps:
+
+      # ==========================================
+      # 01 - FREE DISK SPACE
+      # ==========================================
+      - name: "01 - Don dep dung luong Runner"
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo apt-get clean
+          df -h
+
+      # ==========================================
+      # 02 - INSTALL DEPENDENCIES
+      # ==========================================
+      - name: "02 - Cai dat cong cu bien dich"
+        run: |
+          sudo apt-get update
+
+          sudo apt-get install -y \
+            bc \
+            bison \
+            build-essential \
+            ccache \
+            curl \
+            flex \
+            git \
+            gnupg \
+            gperf \
+            liblz4-tool \
+            libncurses-dev \
+            libssl-dev \
+            libelf-dev \
+            libxml2-utils \
+            lzop \
+            rsync \
+            squashfs-tools \
+            xsltproc \
+            zip \
+            unzip \
+            zlib1g-dev \
+            python3 \
+            python-is-python3 \
+            dwarves \
+            device-tree-compiler \
+            clang-14 \
+            lld-14 \
+            llvm-14 \
+            gcc-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabi
+
+      # ==========================================
+      # 03 - CHECK TOOLCHAIN
+      # ==========================================
+      - name: "03 - Kiem tra Clang LLVM"
+        run: |
+          export PATH="/usr/lib/llvm-14/bin:$PATH"
+
+          clang --version
+          ld.lld --version
+          llvm-ar --version
+
+          echo "Clang toolchain OK"
+
+      # ==========================================
+      # 04 - CHECKOUT KERNEL
+      # ==========================================
+      - name: "04 - Tai ma nguon Kernel lisa"
+        uses: actions/checkout@v4
+        with:
+          repository: chisaki167/android_kernel_xiaomi_lisa
+          ref: d060b2ea7949b4a30037fda071654b9f2745cb62
+          path: kernel
+          fetch-depth: 1
+
+      # ==========================================
+      # 04.1 - FIX MISSING BASEBAND GUARD
+      # ==========================================
+      - name: "04.1 - Fix missing baseband-guard Kconfig"
+        working-directory: kernel
+        run: |
+          set -e
+
+          echo "Checking baseband-guard..."
+
+          if [ ! -f security/baseband-guard/Kconfig ]; then
+            echo "baseband-guard Kconfig is missing."
+
+            sed -i \
+              '\|source "security/baseband-guard/Kconfig"|d' \
+              security/Kconfig
+
+            echo "Removed missing baseband-guard reference."
+          else
+            echo "baseband-guard Kconfig exists."
+          fi
+
+          if grep -n 'baseband-guard/Kconfig' security/Kconfig; then
+            echo "ERROR: Broken baseband-guard reference remains."
+            exit 1
+          fi
+
+          echo "baseband-guard check completed."
+
+      # ==========================================
+      # 05 - CHECKOUT SUKISU NOVA
+      # ==========================================
+      - name: "05 - Tai ma nguon SukiSU Nova"
+        uses: actions/checkout@v4
+        with:
+          repository: SukiSU-Nova/SukiSU-Nova
+          ref: main
+          path: SukiSU-Nova
+          fetch-depth: 1
+
+      # ==========================================
+      # 06 - INTEGRATE SUKISU
+      # ==========================================
+      - name: "06 - Tich hop SukiSU Nova vao Kernel"
+        working-directory: kernel
+        run: |
+          set -e
+
+          echo "Checking SukiSU source..."
+
+          test -f "$GITHUB_WORKSPACE/SukiSU-Nova/kernel/Kconfig"
+          test -f "$GITHUB_WORKSPACE/SukiSU-Nova/kernel/Makefile"
+
+          echo "Creating drivers/kernelsu link..."
+
+          if [ -e drivers/kernelsu ] && [ ! -L drivers/kernelsu ]; then
+            echo "ERROR: drivers/kernelsu already exists as a real directory"
+            exit 1
+          fi
+
+          rm -f drivers/kernelsu
+
+          ln -s \
+            "$GITHUB_WORKSPACE/SukiSU-Nova/kernel" \
+            drivers/kernelsu
+
+          # Check Kconfig reference
+          if ! grep -Fq \
+            'source "drivers/kernelsu/Kconfig"' \
+            drivers/Kconfig; then
+
+            sed -i \
+              '/^endmenu/i source "drivers/kernelsu/Kconfig"' \
+              drivers/Kconfig
+          fi
+
+          # Check Makefile reference
+          if ! grep -Fq \
+            'kernelsu/' \
+            drivers/Makefile; then
+
+            echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+          fi
+
+          # Verify integration
+          test -f drivers/kernelsu/Kconfig
+          test -f drivers/kernelsu/Makefile
+
+          grep -n 'kernelsu' drivers/Kconfig
+          grep -n 'kernelsu' drivers/Makefile
+
+          echo "SukiSU integration OK"
+
+      # ==========================================
+      # 07 - FIND DEFCONFIG
+      # ==========================================
+      - name: "07 - Tim lisa_defconfig"
+        working-directory: kernel
+        run: |
+          set -e
+
+          DEFCONFIG="arch/arm64/configs/lisa_defconfig"
+
+          if [ ! -f "$DEFCONFIG" ]; then
+            echo "ERROR: lisa_defconfig not found"
+            exit 1
+          fi
+
+          echo "DEFCONFIG=lisa_defconfig" >> "$GITHUB_ENV"
+
+          echo "Found: $DEFCONFIG"
+
+      # ==========================================
+      # 08 - CONFIGURE KERNEL
+      # ==========================================
+      - name: "08 - Cau hinh Kernel va SukiSU"
+        working-directory: kernel
+        env:
+          PATH: /usr/lib/llvm-14/bin:/usr/bin:/bin
+        run: |
+          set -e
+
+          mkdir -p out
+
+          make O=out \
+            ARCH=arm64 \
+            LLVM=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            "$DEFCONFIG"
+
+          # Enable SukiSU requirements
+          ./scripts/config --file out/.config \
+            --enable KPROBES \
+            --enable EXT4_FS \
+            --enable KSU
+
+          # KPM disabled for baseline stability
+          ./scripts/config --file out/.config \
+            --disable KPM
+
+          make O=out \
+            ARCH=arm64 \
+            LLVM=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            olddefconfig
+
+          echo "Checking final kernel config..."
+
+          grep -E \
+            'CONFIG_(KPROBES|EXT4_FS|KSU|KPM)=' \
+            out/.config || true
+
+          grep -q '^CONFIG_KPROBES=y$' out/.config
+          grep -q '^CONFIG_EXT4_FS=y$' out/.config
+          grep -q '^CONFIG_KSU=y$' out/.config
+
+          echo "Kernel configuration OK"
+
+      # ==========================================
+      # 09 - BUILD KERNEL
+      # ==========================================
+      - name: "09 - Bien dich Kernel ARM64"
+        working-directory: kernel
+        env:
+          PATH: /usr/lib/llvm-14/bin:/usr/bin:/bin
+          ARCH: arm64
+          SUBARCH: arm64
+          CCACHE_DIR: /home/runner/.ccache
+        run: |
+          set -e
+
+          export KBUILD_BUILD_USER=github-actions
+          export KBUILD_BUILD_HOST=runner
+          export KBUILD_BUILD_VERSION=1
+
+          mkdir -p "$CCACHE_DIR"
+
+          ccache -M 2G
+          ccache -z
+
+          make -j"$(nproc)" \
+            O=out \
+            ARCH=arm64 \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            Image.gz dtbs
+
+          echo "Kernel compilation completed"
+
+      # ==========================================
+      # 10 - VERIFY OUTPUT
+      # ==========================================
+      - name: "10 - Kiem tra Kernel Image DTB DTBO"
+        run: |
+          set -e
+
+          BOOT="kernel/out/arch/arm64/boot"
+
+          if [ -s "$BOOT/Image.gz" ]; then
+            IMAGE="$BOOT/Image.gz"
+          elif [ -s "$BOOT/Image" ]; then
+            IMAGE="$BOOT/Image"
+          else
+            echo "ERROR: Kernel Image missing"
+            find "$BOOT" -maxdepth 3 -type f
+            exit 1
+          fi
+
+          echo "Kernel image: $IMAGE"
+          ls -lh "$IMAGE"
+
+          mkdir -p dist
+
+          cp "$IMAGE" dist/
+
+          DTBO=$(find "$BOOT" \
+            -type f -name "dtbo.img" -print -quit)
+
+          if [ -n "$DTBO" ]; then
+            cp "$DTBO" dist/dtbo.img
+            echo "DTBO found"
+          else
+            echo "No dtbo.img generated"
+          fi
+
+          DTB=$(find "$BOOT" \
+            -maxdepth 2 -type f \
+            \( -name "dtb.img" -o -name "dtb" \) \
+            -print -quit)
+
+          if [ -n "$DTB" ]; then
+            cp "$DTB" dist/dtb
+            echo "DTB found"
+          else
+            echo "No standalone DTB image found"
+          fi
+
+          echo "Output verification completed"
+
+      # ==========================================
+      # 11 - CHECKOUT ANYKERNEL3
+      # ==========================================
+      - name: "11 - Tai AnyKernel3 osm0sis"
+        uses: actions/checkout@v4
+        with:
+          repository: osm0sis/AnyKernel3
+          ref: master
+          path: AnyKernel3
+          fetch-depth: 1
+
+      # ==========================================
+      # 12 - CONFIGURE ANYKERNEL3
+      # ==========================================
+      - name: "12 - Cau hinh AnyKernel3 cho lisa"
+        run: |
+          set -e
+
+          test -f AnyKernel3/tools/ak3-core.sh
+
+          cat > AnyKernel3/anykernel.sh <<'AK3'
+          #!/sbin/sh
+
+          properties() { '
+          kernel.string=Kernel lisa - SukiSU Nova
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=lisa
+          '; }
+
+          BLOCK=auto
+          IS_SLOT_DEVICE=auto
+          RAMDISK_COMPRESSION=auto
+          PATCH_VBMETA_FLAG=auto
+
+          . tools/ak3-core.sh
+
+          split_boot
+          flash_boot
+
+          AK3
+
+          chmod 755 AnyKernel3/anykernel.sh
+
+          # Select kernel image
+          if [ -f dist/Image.gz ]; then
+            cp dist/Image.gz AnyKernel3/Image.gz
+          elif [ -f dist/Image ]; then
+            cp dist/Image AnyKernel3/Image
+          else
+            echo "ERROR: No kernel image"
+            exit 1
+          fi
+
+          # Include standalone DTB if available
+          if [ -f dist/dtb ]; then
+            cp dist/dtb AnyKernel3/dtb
+          fi
+
+          echo "AnyKernel3 configured"
+
+      # ==========================================
+      # 13 - CREATE FLASHABLE ZIP
+      # ==========================================
+      - name: "13 - Dong goi AnyKernel3 ZIP"
+        run: |
+          set -e
+
+          cd AnyKernel3
+
+          zip -r9 \
+            "$GITHUB_WORKSPACE/dist/Kernel-lisa-SukiSU-Nova.zip" \
+            * \
+            -x '.git/*' \
+            -x 'README.md' \
+            -x '*placeholder*'
+
+          cd "$GITHUB_WORKSPACE"
+
+          test -s dist/Kernel-lisa-SukiSU-Nova.zip
+
+          unzip -t dist/Kernel-lisa-SukiSU-Nova.zip
+
+          echo "ZIP packaging completed"
+
+      # ==========================================
+      # 14 - BUILD INFORMATION
+      # ==========================================
+      - name: "14 - Tao thong tin va SHA256"
+        run: |
+          set -e
+
+          {
+            echo "Device: Xiaomi 11 Lite 5G NE"
+            echo "Codename: lisa"
+            echo "Kernel repository: chisaki167/android_kernel_xiaomi_lisa"
+            echo "Kernel commit: d060b2ea7949b4a30037fda071654b9f2745cb62"
+            echo "SukiSU repository: SukiSU-Nova/SukiSU-Nova"
+            echo "SukiSU branch: main"
+            echo "AnyKernel3: osm0sis/AnyKernel3"
+            echo "Architecture: arm64"
+            echo "Compiler: Clang 14"
+            echo "KSU: enabled"
+            echo "KPM: disabled"
+            echo "SUSFS: not integrated"
+          } > dist/BUILD_INFO.txt
+
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+
+          ls -lh
+
+      # ==========================================
+      # 15 - UPLOAD ARTIFACT
+      # ==========================================
+      - name: "15 - Upload Kernel Artifact"
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kernel-lisa-SukiSU-Nova
+          path: dist/
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 30
