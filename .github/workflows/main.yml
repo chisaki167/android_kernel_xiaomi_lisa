@@ -1,0 +1,133 @@
+
+name: Build Kernel lisa
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build lisa ARM64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+
+    steps:
+      - name: "01 - Don dep dung luong Runner"
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo apt-get clean
+
+      - name: "02 - Cai dat cong cu bien dich"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache \
+            curl flex git gnupg gperf \
+            liblz4-tool libncurses5-dev \
+            libssl-dev libxml2-utils lzop \
+            rsync squashfs-tools xsltproc \
+            zip zlib1g-dev python3 \
+            python-is-python3 dwarves \
+            clang lld llvm device-tree-compiler
+
+      - name: "03 - Tai ma nguon kernel lisa"
+        uses: actions/checkout@v4
+        with:
+          repository: chisaki167/android_kernel_xiaomi_lisa
+          ref: d060b2ea7949b4a30037fda071654b9f2745cb62
+          path: kernel
+          fetch-depth: 1
+
+      - name: "04 - Kiem tra phien ban Clang"
+        run: |
+          clang --version
+          ld.lld --version
+
+      - name: "05 - Tim defconfig lisa"
+        working-directory: kernel
+        run: |
+          DEFCONFIG=$(find arch/arm64/configs \
+            -type f -iname '*lisa*defconfig' \
+            -print -quit)
+
+          if [ -z "$DEFCONFIG" ]; then
+            echo "ERROR: Khong tim thay lisa defconfig"
+            find arch/arm64/configs -maxdepth 2 -type f
+            exit 1
+          fi
+
+          echo "DEFCONFIG=$DEFCONFIG" >> "$GITHUB_ENV"
+          echo "Defconfig: $DEFCONFIG"
+
+      - name: "06 - Cau hinh kernel ARM64"
+        working-directory: kernel
+        run: |
+          mkdir -p out
+
+          make O=out \
+            ARCH=arm64 \
+            LLVM=1 \
+            "$DEFCONFIG"
+
+      - name: "07 - Bien dich kernel"
+        working-directory: kernel
+        run: |
+          make -j$(nproc) \
+            O=out \
+            ARCH=arm64 \
+            LLVM=1 \
+            LLVM_IAS=1
+
+      - name: "08 - Kiem tra Image"
+        run: |
+          IMAGE=kernel/out/arch/arm64/boot/Image
+
+          if [ ! -s "$IMAGE" ]; then
+            echo "ERROR: Image khong ton tai"
+            find kernel/out/arch/arm64/boot \
+              -maxdepth 2 -type f
+            exit 1
+          fi
+
+          ls -lh "$IMAGE"
+
+      - name: "09 - Tai AnyKernel3"
+        run: |
+          git clone --depth=1 \
+            https://github.com/osm0sis/AnyKernel3.git \
+            AnyKernel3
+
+      - name: "10 - Dong goi kernel"
+        run: |
+          cp kernel/out/arch/arm64/boot/Image \
+            AnyKernel3/Image
+
+          if [ -s kernel/out/arch/arm64/boot/dtbo.img ]; then
+            cp kernel/out/arch/arm64/boot/dtbo.img \
+              AnyKernel3/dtbo.img
+          fi
+
+          cd AnyKernel3
+
+          zip -r9 ../Kernel-lisa.zip . \
+            -x '.git/*' \
+            -x 'README.md' \
+            -x '*placeholder*'
+
+      - name: "11 - Kiem tra ZIP thanh pham"
+        run: |
+          test -s Kernel-lisa.zip
+          unzip -t Kernel-lisa.zip
+          ls -lh Kernel-lisa.zip
+
+      - name: "12 - Upload GitHub Artifact"
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kernel-lisa
+          path: Kernel-lisa.zip
+          if-no-files-found: error
+          retention-days: 14
